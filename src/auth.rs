@@ -217,7 +217,6 @@ async fn poll_token_request(client_id: &str, device_code: &str) -> Result<String
         match serde_json::from_str::<DeviceTokenResponse>(&text) {
             Ok(token_response) => Ok(token_response.access_token),
             Err(e) => {
-                println!("\nDebug - Response text: {}", text);
                 Err(anyhow!("Failed to parse token response: {} - Response: {}", e, text))
             }
         }
