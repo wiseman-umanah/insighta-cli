@@ -1,0 +1,27 @@
+[package]
+name = "insighta-cli"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "insighta"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.100"
+axum = "0.7"
+base64 = "0.22"
+clap = { version = "4.5.53", features = ["derive", "env"] }
+dirs = "6.0.0"
+rand = "0.8"
+reqwest = { version = "0.13.2", features = ["json", "form"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+sha2 = "0.10"
+tabled = "0.20.0"
+tokio = { version = "1.51.1", features = ["full"] }
+tower = "0.4"
+tower-http = { version = "0.5", features = ["trace"] }
+urlencoding = "2.1.3"
+uuid = { version = "1.0", features = ["v7", "serde"] }
+webbrowser = "1.0"
