@@ -1,16 +1,12 @@
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
-use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Mutex;
 
-use crate::credentials;
-
-const CALLBACK_PORT: u16 = 9999;
-const CALLBACK_PATH: &str = "/callback";
+use crate::{credentials, client};
 
 #[derive(Deserialize)]
 struct AuthResponse {
+    #[allow(dead_code)]
     status: String,
     access_token: String,
     refresh_token: String,
@@ -22,11 +18,37 @@ pub async fn login(api_url: &str) -> Result<()> {
     println!("=== Insighta Labs+ Authentication ===");
     println!();
 
-    // Check if already logged in
-    if credentials::load().is_ok() {
-        println!("You're already logged in!");
-        println!("Use 'insighta whoami' to check your status or 'insighta logout' to sign out first.");
-        return Ok(());
+    // Check if already logged in with valid token
+    if let Ok(creds) = credentials::load() {
+        println!("Checking existing authentication...");
+        
+        // Validate current token
+        let api_url = std::env::var("INSIGHTA_API_URL").unwrap_or_else(|_| "http://localhost:3000".to_string());
+        
+        match reqwest::Client::new()
+            .get(format!("{api_url}/auth/me"))
+            .header("Authorization", format!("Bearer {}", creds.access_token))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+        {
+            Ok(response) => {
+                if response.status().is_success() {
+                    println!("You're already logged in!");
+                    println!("Use 'insighta whoami' to check your status or 'insighta logout' to sign out first.");
+                    return Ok(());
+                } else {
+                    println!("Existing session expired. Starting fresh login...");
+                    // Clear expired credentials
+                    let _ = credentials::clear();
+                }
+            }
+            Err(_) => {
+                println!("Cannot validate existing session. Starting fresh login...");
+                // Clear potentially invalid credentials
+                let _ = credentials::clear();
+            }
+        }
     }
 
     println!("Initiating GitHub Device Flow authentication...");
@@ -100,7 +122,9 @@ struct DeviceCodeResponse {
 #[derive(Deserialize)]
 struct DeviceTokenResponse {
     access_token: String,
+    #[allow(dead_code)]
     token_type: String,
+    #[allow(dead_code)]
     scope: String,
 }
 
@@ -224,115 +248,6 @@ async fn exchange_github_token_for_insighta(api_url: &str, github_token: &str) -
         .context("Failed to parse Insighta token response")
 }
 
-/// Start a temporary HTTP server to receive the OAuth callback
-async fn start_callback_server(port: u16, path: &str) -> Result<(String, String)> {
-    use axum::{
-        extract::Query,
-        routing::get,
-        Router,
-    };
-    use serde::Deserialize;
-
-    #[derive(Deserialize)]
-    struct CallbackQuery {
-        code: String,
-        state: String,
-    }
-
-    let auth_code = Arc::new(Mutex::new(None));
-    let auth_state = Arc::new(Mutex::new(None));
-
-    let code_clone = auth_code.clone();
-    let state_clone = auth_state.clone();
-
-    let callback_handler = move |Query(query): Query<CallbackQuery>| async move {
-        *code_clone.lock().await = Some(query.code.clone());
-        *state_clone.lock().await = Some(query.state.clone());
-        
-        r#"<!DOCTYPE html>
-<html>
-<head>
-    <title>Authentication Successful</title>
-    <meta charset="utf-8">
-    <style>
-        body {
-            font-family: Arial, sans-serif;
-            background: #f5f5f5;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            height: 100vh;
-            margin: 0;
-        }
-        .container {
-            background: white;
-            padding: 40px;
-            border-radius: 10px;
-            box-shadow: 0 4px 12px rgba(0,0,0,0.1);
-            text-align: center;
-            max-width: 400px;
-        }
-        h1 {
-            color: #333;
-            margin-bottom: 20px;
-        }
-        p {
-            color: #666;
-            line-height: 1.6;
-            margin-bottom: 20px;
-        }
-        .success {
-            color: #28a745;
-            font-size: 48px;
-            margin-bottom: 20px;
-        }
-    </style>
-</head>
-<body>
-    <div class="container">
-        <div class="success">✓</div>
-        <h1>Authentication Successful!</h1>
-        <p>You can now close this window and return to the terminal.</p>
-        <p>Your CLI is now authenticated and ready to use.</p>
-    </div>
-</body>
-</html>"#
-    };
-
-    let router = Router::new().route(path, get(callback_handler));
-
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
-        .await
-        .context(format!("Failed to bind callback server to port {}", port))?;
-
-    println!("🔗 Callback server listening on http://localhost:{}{}", port, path);
-
-    // Spawn server in background
-    let server_task = tokio::spawn(async move {
-        axum::serve(listener, router)
-            .await
-            .context("Callback server failed")
-    });
-
-    // Wait for callback with timeout
-    let timeout_duration = std::time::Duration::from_secs(300); // 5 minutes
-    let wait_start = std::time::Instant::now();
-
-    loop {
-        if let (Some(code), Some(state)) = (auth_code.lock().await.as_ref(), auth_state.lock().await.as_ref()) {
-            // Send shutdown signal
-            drop(server_task);
-            return Ok((code.clone(), state.clone()));
-        }
-
-        if wait_start.elapsed() > timeout_duration {
-            drop(server_task);
-            return Err(anyhow!("Authentication timeout: no callback received within 5 minutes"));
-        }
-
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-}
 
 pub async fn logout(api_url: &str) -> Result<()> {
     println!();
@@ -385,10 +300,11 @@ pub async fn whoami() -> Result<()> {
     println!("Refresh Token: {}", truncate_token(&creds.refresh_token));
     
     // Try to get user info from API
-    println!("Verifying token validity...");
+    println!("Fetching user information...");
     
     let api_url = std::env::var("INSIGHTA_API_URL").unwrap_or_else(|_| "http://localhost:3000".to_string());
     
+    // First try to validate token with /api/profiles
     match reqwest::Client::new()
         .get(format!("{api_url}/api/profiles"))
         .header("X-API-Version", "1")
@@ -400,6 +316,53 @@ pub async fn whoami() -> Result<()> {
         Ok(response) => {
             if response.status().is_success() {
                 println!("Token Status: Valid");
+                
+                // Try to get user details
+                if let Ok(user_response) = reqwest::Client::new()
+                    .get(format!("{api_url}/auth/me"))
+                    .header("Authorization", format!("Bearer {}", creds.access_token))
+                    .timeout(Duration::from_secs(5))
+                    .send()
+                    .await
+                {
+                    if user_response.status().is_success() {
+                        if let Ok(user_text) = user_response.text().await {
+                            println!("\n=== User Details ===");
+                            println!("{}", user_text);
+                        }
+                    }
+                } else {
+                    println!("User details not available");
+                }
+            } else if response.status() == 401 {
+                println!("Token Status: Expired - attempting refresh...");
+                
+                // Try to refresh the token
+                match client::refresh(&api_url).await {
+                    Ok(_) => {
+                        println!("Token refreshed successfully!");
+                        
+                        // Retry with new token
+                        if let Ok(user_response) = reqwest::Client::new()
+                            .get(format!("{api_url}/auth/me"))
+                            .header("Authorization", format!("Bearer {}", credentials::load()?.access_token))
+                            .timeout(Duration::from_secs(5))
+                            .send()
+                            .await
+                        {
+                            if user_response.status().is_success() {
+                                if let Ok(user_text) = user_response.text().await {
+                                    println!("\n=== User Details ===");
+                                    println!("{}", user_text);
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        println!("Token Status: Invalid or Expired");
+                        println!("Run 'insighta login' to refresh your authentication.");
+                    }
+                }
             } else {
                 println!("Token Status: Invalid or Expired");
                 println!("Run 'insighta login' to refresh your authentication.");
